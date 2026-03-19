@@ -1,22 +1,17 @@
 # ================================================================
-# main.py  —  Diabetic Retinopathy Training  v2
+# main.py  —  Diabetic Retinopathy Training  v3
 # Dataset : Messidor-2 Preprocessed (Kaggle)
 # Model   : EfficientNet-B4 (Noisy Student / JFT-300M weights)
-#           OR RETFound ViT-L (retinal-fundus pretrained, Nature 2023)
 # ================================================================
 #
-# KEY UPGRADES vs v1
-#   [1] timm EfficientNet-B4 with Noisy Student weights (JFT-300M)
-#       >> much stronger init than plain ImageNet B0
-#   [2] RETFound support — pretrained on 1.6M retinal fundus images
-#   [3] CLAHE always applied — critical for DR lesion visibility
-#   [4] Rich augmentation: rotation, distortions, coarse dropout
-#   [5] WeightedRandomSampler — fixes Messidor-2 class-0 imbalance
-#   [6] Focal Loss with label smoothing
-#   [7] CosineAnnealingWarmRestarts + linear warmup
-#   [8] Mixed Precision (AMP) — 2x faster on RTX 40-series
-#   [9] Quadratic Weighted Kappa (QWK) — the real DR grading metric
-#  [10] Best-checkpoint saving + early stopping
+# UPGRADES vs v2
+#   [1] Ordinal Loss — penalises big grade mistakes more than small ones
+#       directly optimises for QWK which is an ordinal metric
+#   [2] Stronger oversampling — Grade 1/3/4 weighted with power 0.7
+#       instead of 1.0, less aggressive but more balanced
+#   [3] MixUp augmentation — blends two images + labels during training
+#       forces model to learn smoother grade boundaries
+#   [4] PATIENCE = 12, BATCH_SIZE = 16, EPOCHS = 40
 # ================================================================
 
 import os
@@ -58,17 +53,18 @@ BACKBONE      = "efficientnet"
 RETFOUND_CKPT = r"RETFound_cfp.pth"   # only used when BACKBONE="retfound"
 
 NUM_CLASSES   = 5
-IMAGE_SIZE    = 380        # B4 native size; drop to 300 if VRAM is tight
-BATCH_SIZE    = 12         # safe for 8 GB VRAM at 380 px with AMP
-EPOCHS        = 30
+IMAGE_SIZE    = 380        # B4 native size, safe for 8GB VRAM
+BATCH_SIZE    = 16         # increased from 12 — more stable gradients
+EPOCHS        = 40         # increased — ordinal loss needs more time to converge
 LR            = 2e-4
 MIN_LR        = 1e-6
 WEIGHT_DECAY  = 1e-4
 WARMUP_EPOCHS = 3
 LABEL_SMOOTH  = 0.1
-PATIENCE      = 7          # early stopping patience
+PATIENCE      = 12         # increased from 7 — give model more time
 DROPOUT_HEAD  = 0.4
 USE_AMP       = True       # mixed precision — keep True for RTX 40-series
+MIXUP_ALPHA   = 0.4        # MixUp strength — 0.4 is well-tested for medical imaging
 
 # ================================================================
 # 2.  DATA
@@ -156,9 +152,11 @@ class DRDataset(Dataset):
 train_dataset = DRDataset(train_df, DATA_DIR, train_transform)
 val_dataset   = DRDataset(val_df,   DATA_DIR, val_transform)
 
-# Weighted sampler — oversample minority classes
+# Stronger weighted sampler — power 0.7 gives more weight to minority
+# classes than uniform (1.0) but less aggressive than pure inverse frequency
+# This specifically helps Grade 1 (54 samples) and Grade 3/4 (15/7 samples)
 class_counts   = train_df["diagnosis"].value_counts().sort_index().values
-sample_weights = [1.0 / class_counts[lbl] for lbl in train_df["diagnosis"]]
+sample_weights = [1.0 / (class_counts[lbl] ** 0.7) for lbl in train_df["diagnosis"]]
 sampler = WeightedRandomSampler(
     weights=sample_weights, num_samples=len(sample_weights), replacement=True
 )
@@ -169,21 +167,72 @@ val_loader   = DataLoader(val_dataset,   batch_size=BATCH_SIZE,
                           shuffle=False,  num_workers=0, pin_memory=True)
 
 # ================================================================
-# 5.  MODEL
+# 5.  MODEL  (defined in section 6 as OrdinalModel — see below)
 # ================================================================
 
-# Option A: EfficientNet-B4 (Noisy Student, JFT-300M)
-class EfficientNetB4DR(nn.Module):
+# ================================================================
+# 6.  LOSS — Ordinal Loss + Label Smoothing
+#
+#     DR grading is an ORDERED scale: 0 < 1 < 2 < 3 < 4
+#     Ordinal loss penalises predicting grade 0 when true is grade 4
+#     much more than predicting grade 3 — this directly matches how
+#     QWK is calculated (quadratic = big mistakes penalised much more)
+#
+#     Implementation: for a true label k, the model must predict
+#     P(grade > 0), P(grade > 1), ..., P(grade > k-1) all as HIGH
+#     and P(grade > k), ..., P(grade > 3) all as LOW
+# ================================================================
+class OrdinalLoss(nn.Module):
+    def __init__(self, num_classes=NUM_CLASSES, smoothing=LABEL_SMOOTH):
+        super().__init__()
+        self.num_classes = num_classes
+        self.smoothing   = smoothing
+
+    def forward(self, logits, targets):
+        # Convert logits to cumulative probabilities P(grade > k)
+        # using num_classes-1 binary thresholds
+        batch_size = logits.size(0)
+
+        # Build ordinal targets: for true label k,
+        # target[i] = 1 if i < k else 0  (for i in 0..num_classes-2)
+        # e.g. true label 2 -> [1, 1, 0, 0]
+        ordinal_targets = torch.zeros(
+            batch_size, self.num_classes - 1, device=logits.device
+        )
+        for i in range(self.num_classes - 1):
+            ordinal_targets[:, i] = (targets > i).float()
+
+        # Apply label smoothing to ordinal targets
+        ordinal_targets = (ordinal_targets * (1 - self.smoothing) +
+                           self.smoothing * 0.5)
+
+        # Use the logits as cumulative threshold scores
+        # Take the first (num_classes-1) logits as threshold logits
+        threshold_logits = logits[:, :self.num_classes - 1]
+
+        # Binary cross entropy on each threshold
+        loss = F.binary_cross_entropy_with_logits(
+            threshold_logits, ordinal_targets, reduction="mean"
+        )
+        return loss
+
+
+class OrdinalModel(nn.Module):
+    """
+    Wraps EfficientNetB4DR so that the head outputs num_classes-1
+    threshold logits for ordinal loss during training, but at inference
+    we convert cumulative probs back to a grade prediction.
+    """
     def __init__(self, num_classes=NUM_CLASSES, dropout=DROPOUT_HEAD):
         super().__init__()
-        # Noisy Student weights trained on JFT-300M (300M images)
+        self.num_classes = num_classes
         self.backbone = timm.create_model(
             "tf_efficientnet_b4.ns_jft_in1k",
             pretrained=True,
-            num_classes=0,       # remove original classifier head
+            num_classes=0,
             drop_rate=dropout,
         )
-        in_features = self.backbone.num_features   # 1792 for B4
+        in_features = self.backbone.num_features
         self.head = nn.Sequential(
             nn.BatchNorm1d(in_features),
             nn.Dropout(dropout),
@@ -191,72 +240,35 @@ class EfficientNetB4DR(nn.Module):
             nn.SiLU(),
             nn.BatchNorm1d(512),
             nn.Dropout(dropout / 2),
-            nn.Linear(512, num_classes),
+            nn.Linear(512, num_classes - 1),  # num_classes-1 thresholds
         )
 
     def forward(self, x):
-        x = self.backbone(x)    # global-average-pooled feature vector
-        return self.head(x)
+        return self.head(self.backbone(x))
+
+    def predict(self, x):
+        """Convert threshold logits -> grade prediction for inference."""
+        logits = self.forward(x)
+        # P(grade > k) for each threshold
+        cum_probs = torch.sigmoid(logits)
+        # Grade = number of thresholds exceeded
+        preds = cum_probs.gt(0.5).sum(dim=1)
+        return preds, cum_probs
 
 
-# Option B: RETFound (ViT-Large, 1.6M retinal fundus pretrained)
-def load_retfound_model(checkpoint_path, num_classes=NUM_CLASSES):
-    """
-    Download RETFound_cfp.pth from:
-        https://huggingface.co/rmaphoh/RETFound_cfp
-    Run:  pip install timm==0.6.12
-    """
-    model = timm.create_model(
-        "vit_large_patch16_224", pretrained=False, num_classes=num_classes
-    )
-    checkpoint = torch.load(checkpoint_path, map_location="cpu")
-    state_dict = checkpoint.get("model", checkpoint)
-    # Drop head weights — different num_classes
-    state_dict = {k: v for k, v in state_dict.items()
-                  if not k.startswith("head.")}
-    model.load_state_dict(state_dict, strict=False)
-    print(f"RETFound weights loaded. Head re-init for {num_classes} classes.")
-    return model
+criterion = OrdinalLoss(NUM_CLASSES)
 
-
+# ================================================================
+# 7.  DEVICE + INSTANTIATE MODEL
+# ================================================================
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print("Device:", device)
 
-if BACKBONE == "retfound":
-    model = load_retfound_model(RETFOUND_CKPT, NUM_CLASSES).to(device)
-else:
-    model = EfficientNetB4DR(NUM_CLASSES).to(device)
-    print("EfficientNet-B4 (Noisy Student / JFT-300M) loaded.")
+model = OrdinalModel(NUM_CLASSES).to(device)
+print("EfficientNet-B4 (Noisy Student / JFT-300M) loaded with Ordinal head.")
 
 # ================================================================
-# 6.  LOSS — Focal + Label Smoothing
-#     Label smoothing prevents overconfidence on noisy DR grade labels
-# ================================================================
-class FocalLossWithSmoothing(nn.Module):
-    def __init__(self, num_classes, gamma=2.0, smoothing=LABEL_SMOOTH):
-        super().__init__()
-        self.num_classes = num_classes
-        self.gamma       = gamma
-        self.smoothing   = smoothing
-
-    def forward(self, logits, targets):
-        with torch.no_grad():
-            smooth_targets = torch.zeros_like(logits).scatter_(
-                1, targets.unsqueeze(1), 1.0
-            )
-            smooth_targets = (smooth_targets * (1 - self.smoothing) +
-                              self.smoothing / self.num_classes)
-        log_probs    = F.log_softmax(logits, dim=1)
-        ce           = -(smooth_targets * log_probs).sum(dim=1)
-        probs_correct = torch.exp(-ce)
-        focal_weight  = (1 - probs_correct) ** self.gamma
-        return (focal_weight * ce).mean()
-
-
-criterion = FocalLossWithSmoothing(NUM_CLASSES, gamma=2.0)
-
-# ================================================================
-# 7.  OPTIMISER + SCHEDULER
+# 8.  OPTIMISER + SCHEDULER
 #     AdamW with weight decay only on weight matrices (not bias/BN)
 #     CosineAnnealingWarmRestarts for long multi-cycle training
 # ================================================================
@@ -281,6 +293,30 @@ scaler = GradScaler(enabled=USE_AMP)
 # ================================================================
 # 8.  TRAINING LOOP
 # ================================================================
+def mixup_batch(imgs, labels, alpha=MIXUP_ALPHA):
+    """
+    MixUp: blends two images and their labels with a random ratio.
+    e.g. 60% Grade 2 image + 40% Grade 0 image -> mixed label [0.4, 0, 0.6, 0, 0]
+    Forces model to learn smooth boundaries between adjacent grades.
+    """
+    lam    = np.random.beta(alpha, alpha)
+    idx    = torch.randperm(imgs.size(0), device=imgs.device)
+    mixed  = lam * imgs + (1 - lam) * imgs[idx]
+
+    # Build soft ordinal targets for mixed sample
+    # ordinal target for label k = [1]*k + [0]*(num_classes-1-k)
+    def to_ordinal(targets):
+        ord_t = torch.zeros(targets.size(0), NUM_CLASSES - 1, device=targets.device)
+        for i in range(NUM_CLASSES - 1):
+            ord_t[:, i] = (targets > i).float()
+        return ord_t
+
+    ord_a = to_ordinal(labels)
+    ord_b = to_ordinal(labels[idx])
+    mixed_ord = lam * ord_a + (1 - lam) * ord_b
+    return mixed, mixed_ord
+
+
 def warmup_lr(epoch, warmup_epochs=WARMUP_EPOCHS, base_lr=LR):
     if epoch < warmup_epochs:
         return base_lr * (epoch + 1) / warmup_epochs
@@ -302,8 +338,17 @@ def run_epoch(loader, train=True, epoch_num=0):
             imgs, labels = imgs.to(device), labels.to(device)
 
             with autocast(enabled=USE_AMP):
-                outputs = model(imgs)
-                loss    = criterion(outputs, labels)
+                if train:
+                    # Apply MixUp during training only
+                    mixed_imgs, mixed_ord_targets = mixup_batch(imgs, labels)
+                    threshold_logits = model(mixed_imgs)
+                    # MixUp loss: BCE directly against soft ordinal targets
+                    loss = F.binary_cross_entropy_with_logits(
+                        threshold_logits, mixed_ord_targets, reduction="mean"
+                    )
+                else:
+                    threshold_logits = model(imgs)
+                    loss = criterion(threshold_logits, labels)
 
             if train:
                 optimizer.zero_grad()
@@ -313,14 +358,16 @@ def run_epoch(loader, train=True, epoch_num=0):
                 scaler.step(optimizer)
                 scaler.update()
 
-            preds       = outputs.argmax(dim=1)
+            # Predictions: count how many thresholds exceeded
+            cum_probs = torch.sigmoid(threshold_logits.detach())
+            preds     = cum_probs.gt(0.5).sum(dim=1)
+
             correct    += (preds == labels).sum().item()
             total      += labels.size(0)
             total_loss += loss.item() * labels.size(0)
             all_preds.extend(preds.cpu().numpy())
             all_labels.extend(labels.cpu().numpy())
 
-            # Live stats inside the bar
             bar.set_postfix(
                 loss=f"{total_loss/total:.4f}",
                 acc=f"{correct/total:.3f}",
@@ -392,14 +439,15 @@ print(f"Best model saved to: {SAVE_PATH}")
 # 9.  FINAL CLASSIFICATION REPORT  (reload best checkpoint)
 # ================================================================
 model.load_state_dict(torch.load(SAVE_PATH, map_location=device))
-_, _, _ = run_epoch(val_loader, train=False)   # warm cache
+model.eval()
 
 all_preds, all_labels = [], []
-model.eval()
 with torch.no_grad():
     for imgs, labels in val_loader:
-        imgs   = imgs.to(device)
-        preds  = model(imgs).argmax(dim=1)
+        imgs = imgs.to(device)
+        logits    = model(imgs)
+        cum_probs = torch.sigmoid(logits)
+        preds     = cum_probs.gt(0.5).sum(dim=1)
         all_preds.extend(preds.cpu().numpy())
         all_labels.extend(labels.numpy())
 
