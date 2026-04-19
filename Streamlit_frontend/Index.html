@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>DR Detector</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<div class="container">
+    <h1>Eye Health Check</h1>
+    <p class="subtitle">Upload a retinal image to check for signs of Diabetic Retinopathy</p>
+
+    <div class="upload-box">
+        <input type="file" id="imageInput" accept="image/*" />
+        <button onclick="sendImage()">Analyze</button>
+    </div>
+
+    <div class="preview">
+        <img id="previewImage" />
+    </div>
+
+    <div class="result-card" id="resultCard">
+        <h2 id="resultTitle">No analysis yet</h2>
+        <p id="resultDesc"></p>
+    </div>
+</div>
+
+<script>
+    const input = document.getElementById("imageInput");
+    const preview = document.getElementById("previewImage");
+
+    input.addEventListener("change", () => {
+        const file = input.files[0];
+        if (file) {
+            preview.src = URL.createObjectURL(file);
+            preview.style.display = "block";
+        }
+    });
+
+    function getMessage(grade) {
+        switch (grade) {
+            case 0:
+                return ["No Diabetic Retinopathy detected",
+                        "Your scan looks healthy. No immediate signs detected."];
+            case 1:
+                return ["Mild Diabetic Retinopathy detected",
+                        "Early signs detected. Regular monitoring is recommended."];
+            case 2:
+                return ["Moderate Diabetic Retinopathy detected",
+                        "Signs are noticeable. Consider consulting a specialist."];
+            case 3:
+                return ["Severe Diabetic Retinopathy detected",
+                        "Significant signs detected. Medical attention is advised."];
+            case 4:
+                return ["Proliferative Diabetic Retinopathy detected",
+                        "Advanced stage detected. Please consult a doctor urgently."];
+            default:
+                return ["Unknown result", "Could not interpret the result."];
+        }
+    }
+
+    async function sendImage() {
+        const file = input.files[0];
+        if (!file) {
+            alert("Please select an image");
+            return;
+        }
+
+        const formData = new FormData();
+        formData.append("file", file);
+
+        document.getElementById("resultTitle").textContent = "Analyzing...";
+        document.getElementById("resultDesc").textContent = "";
+
+        try {
+            const response = await fetch("http://127.0.0.1:5000/predict", {
+                method: "POST",
+                body: formData
+            });
+
+            const data = await response.json();
+            const grade = data.prediction;
+
+            const [title, desc] = getMessage(grade);
+
+            document.getElementById("resultTitle").textContent = title;
+            document.getElementById("resultDesc").textContent = desc;
+
+        } catch (err) {
+            document.getElementById("resultTitle").textContent = "Error";
+            document.getElementById("resultDesc").textContent = "Something went wrong. Try again.";
+        }
+    }
+</script>
+
+</body>
+</html>

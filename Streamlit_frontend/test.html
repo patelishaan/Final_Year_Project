@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>DR Model Test</title>
+</head>
+<body>
+
+    <h2>Upload Image for Prediction</h2>
+
+    <input type="file" id="imageInput" />
+    <br><br>
+    <button onclick="sendImage()">Predict</button>
+
+    <h3>Result:</h3>
+    <pre id="result"></pre>
+
+    <script>
+        async function sendImage() {
+            const input = document.getElementById("imageInput");
+            const file = input.files[0];
+
+            if (!file) {
+                alert("Please select an image");
+                return;
+            }
+
+            const formData = new FormData();
+            formData.append("file", file);
+
+            try {
+                const response = await fetch("http://127.0.0.1:5000/predict", {
+                    method: "POST",
+                    body: formData
+                });
+
+                const data = await response.json();
+
+                document.getElementById("result").textContent =
+                    JSON.stringify(data, null, 2);
+
+            } catch (error) {
+                document.getElementById("result").textContent =
+                    "Error: " + error;
+            }
+        }
+    </script>
+
+</body>
+</html>
